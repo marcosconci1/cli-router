@@ -37,6 +37,7 @@ _THREADS: dict[str, threading.Thread] = {}
 _PROCS: dict[str, subprocess.Popen] = {}
 _LOCK_FDS: dict[str, int] = {}
 _CANCEL: set[str] = set()
+_NOTIFYING_TASKS: set[str] = set()
 _LOCK = threading.RLock()
 _STATE_CHANGED = threading.Condition(_LOCK)
 _ACTIVE_STATES = {"queued", "running", "cancelling"}
@@ -345,15 +346,46 @@ def _notify_setting(key: str) -> bool:
 
 
 def _notify_error_if_needed(data: dict[str, Any]) -> None:
-    if data.get("state") not in {"blocked", "failed_verification"} or not _notify_setting("notify-errors"):
-        return
+    task_id = str(data.get("task_id", ""))
+    with _LOCK:
+        if (data.get("state") not in {"blocked", "failed_verification"}
+                or data.get("error_notified")
+                or not _notify_setting("notify-errors")):
+            return
+        try:
+            persisted = _read(task_id) if task_id else None
+        except Exception:
+            persisted = None
+        if (task_id and task_id in _NOTIFYING_TASKS) or (
+                isinstance(persisted, dict) and persisted.get("error_notified")):
+            data["error_notified"] = True
+            return
+        data["error_notified"] = True
+        if isinstance(persisted, dict) and persisted is not data:
+            persisted["error_notified"] = True
+        if task_id:
+            _NOTIFYING_TASKS.add(task_id)
+        try:
+            _write(task_id, data)
+        except Exception:
+            pass
     message = _safe_text(notify.post_error(data), 500)
     try:
-        if hermes_adapter.post_and_edit(message, data.get("task_id")) is not None:
-            data["error_notified"] = True
-            _write(str(data.get("task_id", "")), data)
+        if hermes_adapter.post_and_edit(message, data.get("task_id")) is None and task_id:
+            try:
+                latest = _read(task_id)
+            except Exception:
+                latest = None
+            if isinstance(latest, dict):
+                for key in ("route_warnings", "events"):
+                    if key in latest:
+                        data[key] = latest[key]
     except Exception as exc:
         _record_route_warning(data.get("task_id"), "notification", exc, data)
+    finally:
+        if task_id:
+            with _LOCK:
+                _NOTIFYING_TASKS.discard(task_id)
 
 
 def _task_dir() -> Path:
@@ -1207,13 +1239,16 @@ def _record_jev_answer(task_id: str | None, question: str, choice: Any, options:
 
 def _record_route_warning(task_id: str | None, purpose: str, error: Exception,
                           in_memory_data: dict[str, Any] | None = None) -> None:
-    if not task_id or not re.fullmatch(r"[0-9a-f]{32}", task_id):
+    valid_id = bool(task_id and re.fullmatch(r"[0-9a-f]{32}", task_id))
+    if not valid_id and in_memory_data is None:
         return
-    data = in_memory_data if in_memory_data is not None else _read(task_id)
+    data = in_memory_data if in_memory_data is not None else (_read(task_id) if valid_id and task_id else None)
     if not data:
         return
     message = (f"notification delivery failed ({type(error).__name__})"
                if purpose == "notification" else
+               f"ai-memory ledger read failed ({type(error).__name__})"
+               if purpose == "ledger" else
                f"Jev {purpose} ranking failed ({type(error).__name__}); deterministic benchmark fallback used")
     events = data.get("events") if isinstance(data.get("events"), list) else []
     events.append({"at": _stamp(), "event": "route_warning", "message": message})
@@ -1222,7 +1257,12 @@ def _record_route_warning(task_id: str | None, purpose: str, error: Exception,
     if message not in warnings:
         warnings.append(message)
     data["route_warnings"] = warnings
-    _write(task_id, data)
+    if valid_id and task_id:
+        try:
+            _write(task_id, data)
+        except Exception:
+            if in_memory_data is None:
+                raise
 
 
 def _record_jev_disabled(task_id: str | None, action: str,
@@ -2120,6 +2160,113 @@ def _failure_category(stdout: str, stderr: str) -> str:
     return "failed"
 
 
+_AIM_WRAPPER_LOG_LINE = re.compile(
+    r"(?i)^(?:\[?ai-memory\]?:?\s*)?(?:saved\s+\d+\s+new\s+event\(s\)|finalized\s+the\s+\S+\s+session\b).*$"
+)
+_LEDGER_ACCOUNT_STOP_MARKERS = (
+    "payment is past due",
+    "payment past due",
+    "can't use your",
+    "cannot use your",
+    "subscription",
+    "unauthorized",
+    "invalid api key",
+    "expired api key",
+    "billing",
+    "account is disabled",
+    "account disabled",
+    "account is suspended",
+    "account suspended",
+    "authentication failed",
+)
+_ORIG_LEDGER_ROWS = getattr(ai_memory_bridge, "_ledger_rows", None) if ai_memory_bridge else None
+_ORIG_BRIDGE_COMMAND = getattr(ai_memory_bridge, "_command", None) if ai_memory_bridge else None
+_ORIG_READ_CONTEXT = getattr(ai_memory_bridge, "read_context", None) if ai_memory_bridge else None
+_ORIG_READ_CONTEXT_WAIT = getattr(ai_memory_bridge, "read_context_with_wait", None) if ai_memory_bridge else None
+
+
+def _has_empty_worker_stdio(outcome: dict[str, Any]) -> bool:
+    if str(outcome.get("stdout") or "").strip():
+        return False
+    stderr_lines = [
+        line.strip() for line in str(outcome.get("stderr") or "").splitlines()
+        if line.strip() and not _AIM_WRAPPER_LOG_LINE.match(line.strip())
+    ]
+    return not stderr_lines
+
+
+def _read_final_assistant_event(repo: Path, workstream_id: str) -> str | None:
+    """Read the final assistant event from a workstream using bounded ledger queries."""
+    if ai_memory_bridge is None:
+        raise RuntimeError("ai-memory bridge module is unavailable")
+    use_rows = (
+        getattr(ai_memory_bridge, "_ledger_rows", None) is not _ORIG_LEDGER_ROWS
+        or getattr(ai_memory_bridge, "_command", None) is not _ORIG_BRIDGE_COMMAND
+        or (
+            getattr(ai_memory_bridge, "read_context", None) is _ORIG_READ_CONTEXT
+            and getattr(ai_memory_bridge, "read_context_with_wait", None) is _ORIG_READ_CONTEXT_WAIT
+        )
+    )
+    if use_rows:
+        rows = ai_memory_bridge._ledger_rows(repo, workstream_id, None, limit=20)
+        if not isinstance(rows, list):
+            raise RuntimeError("ai-memory returned an invalid workstream ledger")
+        assistant_events: list[tuple[int, int, str]] = []
+        for index, row in enumerate(rows):
+            if not isinstance(row, dict) or row.get("kind") == "tool_call":
+                continue
+            if row.get("role") != "assistant" and row.get("kind") != "assistant":
+                continue
+            content = row.get("content")
+            if isinstance(content, str) and content.strip():
+                seq = row["sequence"] if isinstance(row.get("sequence"), int) else index
+                assistant_events.append((seq, index, content.strip()))
+        if not assistant_events:
+            return None
+        assistant_events.sort(key=lambda item: (item[0], item[1]))
+        return assistant_events[-1][2]
+    reader = (
+        ai_memory_bridge.read_context_with_wait
+        if getattr(ai_memory_bridge, "read_context_with_wait", None) is not _ORIG_READ_CONTEXT_WAIT
+        else ai_memory_bridge.read_context
+    )
+    result = reader(repo, workstream_id)
+    packet = result[0] if isinstance(result, tuple) else str(result or "")
+    matches = list(re.finditer(r"\[event\s+\d+\s+([^\]]+)\]\n(.*?)(?=\n\n\[(?:event|session)\s+|\Z)", packet, re.DOTALL))
+    if matches:
+        for match in reversed(matches):
+            label, content = match.group(1).lower(), match.group(2).strip()
+            if "assistant" in label and "tool_call" not in label and content:
+                return content
+        return None
+    text = packet.strip()
+    if text and not text.startswith("Historical task events from ai-memory follow."):
+        return text
+    return None
+
+
+def _classify_ledger_account_stop(repo: Path, memory_ref: Any, task_id: str | None = None,
+                                  data: dict[str, Any] | None = None) -> str | None:
+    """Return a trimmed provider message when the final assistant ledger event matches account-stop markers."""
+    if not isinstance(memory_ref, dict):
+        return None
+    workstream_id = memory_ref.get("workstream_id")
+    if not isinstance(workstream_id, str) or not workstream_id.strip():
+        return None
+    try:
+        final_event = _read_final_assistant_event(repo, workstream_id.strip())
+    except Exception as exc:
+        _record_route_warning(task_id, "ledger", exc, data)
+        return None
+    if not final_event:
+        return None
+    low = final_event.lower()
+    if not any(marker in low for marker in _LEDGER_ACCOUNT_STOP_MARKERS):
+        return None
+    cleaned = re.sub(r"\s+", " ", final_event).strip()
+    return _safe_text(cleaned, 240)
+
+
 def _work_tree_root(repo: Path) -> Path:
     """The Git work-tree root. Git reports status and diff paths relative to it, not to a task
     repository that is a subdirectory (a module of a monorepo)."""
@@ -2762,6 +2909,13 @@ def _worker(task_id: str, repo: Path, task: str, mode: str, criteria: list[dict[
             else:
                 data["ai_memory"].update(state="blocked",
                                          error=_safe_text(outcome.get("reason", "memory bridge failed"), 300))
+            ledger_account_stop_reason = None
+            if outcome_kind == "failed" and _has_empty_worker_stdio(outcome):
+                ledger_account_stop_reason = _classify_ledger_account_stop(repo, memory_ref, task_id, data)
+                if ledger_account_stop_reason:
+                    outcome_kind = "account_stop"
+                    outcome["outcome"] = "account_stop"
+                    outcome["reason"] = ledger_account_stop_reason
             external_failed = False
             external_unreviewed = False
             local_acceptance_failed = False
@@ -2959,8 +3113,11 @@ def _worker(task_id: str, repo: Path, task: str, mode: str, criteria: list[dict[
                             attempt=attempt_index, state="blocked", finished_at=_stamp())
                 return
             if outcome_kind == "account_stop":
+                blocked_message = "account-wide authentication or quota failure; stopped"
+                if ledger_account_stop_reason:
+                    blocked_message = f"{blocked_message}: {ledger_account_stop_reason}"
                 _transition(data, "blocked", "task_blocked",
-                            "account-wide authentication or quota failure; stopped",
+                            blocked_message,
                             attempt=attempt_index, state="blocked", finished_at=_stamp())
                 return
             if outcome_kind in ("timeout", "cancelled"):
