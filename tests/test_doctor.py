@@ -324,6 +324,54 @@ platform_toolsets:
         with tempfile.TemporaryDirectory() as temp:
             self.assertIn("config", [c["name"] for c in doctor.run_checks(temp)])
 
+    def test_disk_headroom_thresholds_and_tmp_reported(self):
+        from types import SimpleNamespace
+
+        cases = [
+            ("healthy", 5 * 1024**3, 3 * 1024**3, "ok", "5.0 GB", "3.0 GB"),
+            ("warn_1gb", 1 * 1024**3, 768 * 1024**2, "warn", "1.0 GB", "768 MB"),
+            ("fail_400mb", 400 * 1024**2, 2 * 1024**3, "fail", "400 MB", "2.0 GB"),
+        ]
+        for label, runtime_bytes, tmp_bytes, expected_status, expected_runtime_str, expected_tmp_str in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as temp:
+                home = Path(temp)
+                target = home / "runtime" / "cli-tasks"
+
+                def fake_statvfs(path):
+                    p = str(path)
+                    if p == "/tmp" or p == str(Path("/tmp")):
+                        return SimpleNamespace(f_bavail=tmp_bytes // 4096, f_frsize=4096, f_bsize=4096)
+                    return SimpleNamespace(f_bavail=runtime_bytes // 4096, f_frsize=4096, f_bsize=4096)
+
+                with patch.object(doctor.os, "statvfs", side_effect=fake_statvfs):
+                    res = doctor._check_disk_headroom(home)
+                self.assertEqual(res["name"], "disk-headroom")
+                self.assertEqual(res["status"], expected_status)
+                self.assertIn(str(target), res["hint"])
+                self.assertIn(expected_runtime_str, res["hint"])
+                self.assertIn("/tmp", res["hint"])
+                self.assertIn(expected_tmp_str, res["hint"])
+
+    def test_run_checks_wires_disk_headroom_next_to_runtime_dir_and_surfaces_fail(self):
+        from types import SimpleNamespace
+
+        def fake_statvfs(path):
+            if str(path) == "/tmp":
+                return SimpleNamespace(f_bavail=(2 * 1024**3) // 4096, f_frsize=4096, f_bsize=4096)
+            return SimpleNamespace(f_bavail=(400 * 1024**2) // 4096, f_frsize=4096, f_bsize=4096)
+
+        with tempfile.TemporaryDirectory() as temp, \
+             patch.object(doctor.os, "statvfs", side_effect=fake_statvfs):
+            checks = doctor.run_checks(temp)
+        names = [c["name"] for c in checks]
+        self.assertIn("runtime-dir", names)
+        self.assertIn("disk-headroom", names)
+        self.assertEqual(abs(names.index("disk-headroom") - names.index("runtime-dir")), 1)
+        disk_check = next(c for c in checks if c["name"] == "disk-headroom")
+        self.assertEqual(disk_check["status"], "fail")
+        self.assertIn("400 MB", disk_check["hint"])
+        self.assertIn("/tmp", disk_check["hint"])
+
 
 if __name__ == "__main__":
     unittest.main()

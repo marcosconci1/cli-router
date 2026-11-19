@@ -395,6 +395,63 @@ def _task_dir() -> Path:
     return p
 
 
+REVIEW_TMP_MAX_AGE_SECONDS = 24 * 60 * 60
+
+
+def _review_tmp_root() -> Path:
+    try:
+        base = _task_dir()
+    except Exception:
+        base = Path(os.environ.get("TMPDIR", "/tmp")) / "runtime" / "cli-tasks"
+        base.mkdir(parents=True, exist_ok=True)
+        os.chmod(base, 0o700)
+    p = base / "review-tmp"
+    p.mkdir(parents=True, exist_ok=True)
+    os.chmod(p, 0o700)
+    return p
+
+
+def _review_tmp_dir(task_id: str) -> Path:
+    p = _review_tmp_root() / task_id
+    p.mkdir(parents=True, exist_ok=True)
+    os.chmod(p, 0o700)
+    return p
+
+
+def _cleanup_stale_review_tmp(now: float | None = None) -> int:
+    """Remove review-tmp/* trees older than 24 hours and record one journal event."""
+    now = time.time() if now is None else now
+    cutoff = now - REVIEW_TMP_MAX_AGE_SECONDS
+    removed = 0
+    kept = 0
+    try:
+        root = _task_dir() / "review-tmp"
+        entries = sorted(root.iterdir()) if root.is_dir() else []
+    except Exception:
+        entries = []
+    for entry in entries:
+        try:
+            if entry.name in _THREADS:
+                kept += 1
+                continue
+            record = _read(entry.name)
+            if isinstance(record, dict) and record.get("state") in _ACTIVE_STATES:
+                kept += 1
+                continue
+            if entry.lstat().st_mtime >= cutoff:
+                kept += 1
+                continue
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry)
+            else:
+                entry.unlink(missing_ok=True)
+            removed += 1
+        except OSError:
+            continue
+    _journal("review_tmp_cleanup", {"removed": removed, "kept": kept})
+    return removed
+
+
 def _stamp() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -1501,17 +1558,29 @@ def _jev_handoff(task: str, previous_attempt: dict[str, Any], verification: dict
     return answer == "continue"
 
 
-def _environment(cli: str, *, openrouter_key: str | None = None, home: str | None = None) -> dict[str, str]:
+def _environment(cli: str, *, openrouter_key: str | None = None, home: str | None = None,
+                 review_tmp: Path | str | None = None) -> dict[str, str]:
     keep = {"PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR", "USER", "LOGNAME"}
     env = {k: v for k, v in os.environ.items() if k in keep}
     # Keep only identity stores explicitly required by each subscription CLI.
     if cli == "codex":
         env["CODEX_HOME"] = str(Path.home() / ".codex")
-    elif cli in ("agy", "claude"):
+        if review_tmp is not None:
+            env["TMPDIR"] = str(review_tmp)
+    elif cli == "claude":
         env["HOME"] = str(Path.home())
+        if review_tmp is not None:
+            env.pop("TMPDIR", None)
+            env["CLAUDE_CODE_TMPDIR"] = str(review_tmp)
+    elif cli == "agy":
+        env["HOME"] = str(Path.home())
+        if review_tmp is not None:
+            env["TMPDIR"] = str(review_tmp)
     elif cli == "kimi":
         env["HOME"] = str(Path.home())
         env["KIMI_CODE_HOME"] = str(Path.home() / ".kimi-code")
+        if review_tmp is not None:
+            env["TMPDIR"] = str(review_tmp)
     elif cli == "opencode":
         if not home or not openrouter_key:
             raise RuntimeError("isolated OpenCode home or OpenRouter credential is missing")
@@ -1520,6 +1589,8 @@ def _environment(cli: str, *, openrouter_key: str | None = None, home: str | Non
                     "XDG_DATA_HOME": str(isolated / "data"), "XDG_CACHE_HOME": str(isolated / "cache"),
                     "XDG_STATE_HOME": str(isolated / "state"), "OPENCODE_CONFIG_DIR": str(isolated / "opencode"),
                     "OPENCODE_CONFIG": str(isolated / "opencode.json"), "OPENROUTER_API_KEY": openrouter_key})
+        if review_tmp is not None:
+            env["TMPDIR"] = str(review_tmp)
     return env
 
 
@@ -1616,19 +1687,32 @@ def _run_candidate(candidate: dict[str, Any], task: str, repo: Path, mode: str, 
     native_args: list[str] = []
     executable: str | None = None
     isolated = None
+    review_tmp = _review_tmp_dir(task_id) if role == "verify" else None
+    tmp_env: tuple[str, str] | None = None
+
+    def cleanup_scratch() -> None:
+        if isolated is not None:
+            isolated.cleanup()
+        if review_tmp is not None:
+            shutil.rmtree(review_tmp, ignore_errors=True)
+
     if cli == "codex":
         executable = _installed_cli("codex")
         if not executable:
+            cleanup_scratch()
             return {"outcome": "unavailable", "reason": "installed Codex executable is unavailable"}
         if role == "verify":
+            tmp_env = ("TMPDIR", str(review_tmp))
             # A review must record ai-memory's repository path, so the snapshot is aliased there
             # inside the router's bubblewrap. Codex's own sandbox is also bubblewrap, which this
             # host cannot nest, so the outer sandbox is the confinement for review attempts.
             native_args = ["--ask-for-approval", "never", "exec", "--json", "--model", model,
                            "--sandbox", "danger-full-access", "--cd", str(memory_repo), "-"]
             sandbox = _sandbox_launcher(cli, executable, repo, mode, visible_repo=memory_repo,
-                                        state=REVIEW_SANDBOX_STATE[cli])
+                                        state=REVIEW_SANDBOX_STATE[cli],
+                                        review_tmp=review_tmp, tmp_env=tmp_env)
             if sandbox is None:
+                cleanup_scratch()
                 return {"outcome": "unavailable", "reason": "bubblewrap sandbox is unavailable"}
             isolated, executable = sandbox
         else:
@@ -1638,6 +1722,7 @@ def _run_candidate(candidate: dict[str, Any], task: str, repo: Path, mode: str, 
     elif cli in SANDBOX_STATE:
         executable = shutil.which(cli)
         if not executable:
+            cleanup_scratch()
             return {"outcome": "unavailable", "reason": f"installed {cli} executable is unavailable"}
         if cli == "claude":
             read_only = mode == "analysis"
@@ -1648,24 +1733,35 @@ def _run_candidate(candidate: dict[str, Any], task: str, repo: Path, mode: str, 
                            "--strict-mcp-config", "--setting-sources", "project"]
             if effort:
                 native_args[3:3] = ["--effort", effort]
+            if role == "verify":
+                tmp_env = ("CLAUDE_CODE_TMPDIR", str(review_tmp))
         elif cli == "kimi":
             native_args = ["-m", model, "-p", prompt]
+            if role == "verify":
+                tmp_env = ("TMPDIR", str(review_tmp))
         else:
             native_args = ["--model", model, "--dangerously-skip-permissions", "--disable-slash-commands",
                            f"--prompt={prompt}"]
+            if role == "verify":
+                tmp_env = ("TMPDIR", str(review_tmp))
         sandbox = _sandbox_launcher(
             cli, executable, repo, mode,
-            visible_repo=memory_repo if role == "verify" else repo)
+            visible_repo=memory_repo if role == "verify" else repo,
+            review_tmp=review_tmp, tmp_env=tmp_env)
         if sandbox is None:
+            cleanup_scratch()
             return {"outcome": "unavailable", "reason": "bubblewrap sandbox is unavailable"}
         isolated, executable = sandbox
     elif cli == "opencode":
         executable = _installed_cli("opencode")
         if not executable:
+            cleanup_scratch()
             return {"outcome": "unavailable", "reason": "installed OpenCode executable is unavailable"}
         if not _opencode_environment_safe(repo):
+            cleanup_scratch()
             return {"outcome": "unavailable", "reason": "OpenCode config or plugins in the environment cannot be isolated safely"}
         if effort is not None:
+            cleanup_scratch()
             return {"outcome": "unavailable", "reason": "OpenRouter effort is not advertised; provider default is required"}
         isolated = tempfile.TemporaryDirectory(prefix="hermes-opencode-", dir=os.environ.get("TMPDIR", "/tmp"))
         config_dir = Path(isolated.name) / "opencode"
@@ -1691,17 +1787,19 @@ def _run_candidate(candidate: dict[str, Any], task: str, repo: Path, mode: str, 
             native_args.extend(["--variant", effort])
         native_args.extend(["--format", "json", "--prompt", prompt])
         if role == "verify":
+            tmp_env = ("TMPDIR", str(review_tmp))
             # Same alias as the other reviewers; the isolated OpenCode home stays writable.
             sandbox = _sandbox_launcher(cli, executable, repo, mode, visible_repo=memory_repo,
-                                        state=(isolated.name,), scratch=isolated)
+                                        state=(isolated.name,), scratch=isolated,
+                                        review_tmp=review_tmp, tmp_env=tmp_env)
             if sandbox is None:
-                isolated.cleanup()
+                cleanup_scratch()
                 return {"outcome": "unavailable", "reason": "bubblewrap sandbox is unavailable"}
             executable = sandbox[1]
         elif mode == "analysis":
             bwrap = shutil.which("bwrap")
             if not bwrap:
-                isolated.cleanup()
+                cleanup_scratch()
                 return {"outcome": "unavailable", "reason": "bubblewrap read-only isolation is unavailable"}
             task_home = str(Path(isolated.name))
             for subdir in ("home", "config", "data", "cache", "state", "opencode"):
@@ -1721,15 +1819,16 @@ def _run_candidate(candidate: dict[str, Any], task: str, repo: Path, mode: str, 
                        "--setenv", "PATH", os.environ.get("PATH", "/usr/bin:/bin"), executable,
                        *native_args]
     else:
+        cleanup_scratch()
         return {"outcome": "unavailable", "reason": "worker invocation is not validated for this route"}
     task_lock_fd = _LOCK_FDS.get(task_id)
     pass_fds = (task_lock_fd,) if task_lock_fd is not None and os.name == "posix" else ()
-    owns_tempdir = isolated is not None
     if cli == "opencode" and mode == "analysis" and task_lock_fd is not None:
-        isolated.cleanup()
+        cleanup_scratch()
         return {"outcome": "unavailable", "reason": "read-only OpenCode sandbox cannot yet preserve repository process ownership"}
     worker_env = _environment(cli, openrouter_key=openrouter_key,
-                              home=isolated.name if cli == "opencode" else None)
+                              home=isolated.name if cli == "opencode" else None,
+                              review_tmp=review_tmp)
     # The ai-memory host process uses the operator's existing local auth.
     # Pass only bounded worker environment values to its managed child; its
     # root bearer is explicitly overridden to empty by the bridge.
@@ -1739,15 +1838,16 @@ def _run_candidate(candidate: dict[str, Any], task: str, repo: Path, mode: str, 
                         "AI_MEMORY_AUTH_TOKEN", "AI_MEMORY_SERVER_URL", "AI_MEMORY_BASE_PATH",
                         "AI_MEMORY_DATA_DIR", "AI_MEMORY_CONFIG"}}
     run_env.setdefault("HOME", str(Path.home()))
+    if tmp_env is not None:
+        run_env.pop("TMPDIR", None)
+        run_env[tmp_env[0]] = tmp_env[1]
     if memory_mode != "standalone" and not run_env.get("AI_MEMORY_AUTH_TOKEN"):
-        if owns_tempdir:
-            isolated.cleanup()
+        cleanup_scratch()
         return {"outcome": "memory_blocked", "reason": "ai-memory authentication is unavailable"}
     if cli == "opencode" and openrouter_key:
         run_env["OPENROUTER_API_KEY"] = openrouter_key
     if ai_memory_bridge is None and memory_mode != "standalone":
-        if owns_tempdir:
-            isolated.cleanup()
+        cleanup_scratch()
         return {"outcome": "memory_blocked", "reason": "ai-memory bridge module is unavailable"}
     if memory_mode == "standalone":
         harness = {"codex": "codex", "opencode": "opencode", "kimi": "kimi",
@@ -1761,8 +1861,7 @@ def _run_candidate(candidate: dict[str, Any], task: str, repo: Path, mode: str, 
                 fresh=fresh_session or role == "verify" or (cli == "codex" and precise_analysis))
             ai_memory_bridge.verify_runtime(memory_repo)
         except ai_memory_bridge.AiMemoryError as exc:
-            if owns_tempdir:
-                isolated.cleanup()
+            cleanup_scratch()
             return {"outcome": "memory_blocked", "reason": _safe_text(str(exc), 300)}
     def resource_wait(reason):
         record = _read(task_id) if hermes_adapter.has_context() else None
@@ -1774,8 +1873,7 @@ def _run_candidate(candidate: dict[str, Any], task: str, repo: Path, mode: str, 
         lease = worker_resources.acquire(lambda: task_id in _CANCEL, resource_wait,
                                          max_workers=_max_workers())
     except worker_resources.ResourceBlocked as exc:
-        if owns_tempdir:
-            isolated.cleanup()
+        cleanup_scratch()
         return {"outcome": "cancelled" if exc.cancelled else "resource_blocked", "reason": str(exc)}
     pass_fds = (*pass_fds, *getattr(lease, "fds", (lease.fd,)))
     try:
@@ -1789,13 +1887,11 @@ def _run_candidate(candidate: dict[str, Any], task: str, repo: Path, mode: str, 
                                 start_new_session=True, pass_fds=pass_fds)
     except OSError as exc:
         lease.close()
-        if owns_tempdir:
-            isolated.cleanup()
+        cleanup_scratch()
         return {"outcome": "resource_blocked", "reason": f"protected worker could not start ({type(exc).__name__})"}
     except BaseException:
         lease.close()
-        if owns_tempdir:
-            isolated.cleanup()
+        cleanup_scratch()
         raise
     with _LOCK:
         _PROCS[task_id] = proc
@@ -1813,8 +1909,7 @@ def _run_candidate(candidate: dict[str, Any], task: str, repo: Path, mode: str, 
         lease.close()
         with _LOCK:
             _PROCS.pop(task_id, None)
-        if owns_tempdir:
-            isolated.cleanup()
+        cleanup_scratch()
     codex_tool_call = (cli != "codex" or not precise_analysis
                        or _codex_output_has_tool_call(stdout))
     if cli == "claude":
@@ -2058,7 +2153,9 @@ def _git_metadata_binds(repo: Path, visible_repo: Path, mode: str) -> list[str]:
 def _sandbox_launcher(cli: str, executable: str, repo: Path, mode: str,
                       visible_repo: Path | None = None, *, state: tuple[str, ...] | None = None,
                       scratch: tempfile.TemporaryDirectory | None = None,
-                      home: Path | None = None):
+                      home: Path | None = None,
+                      review_tmp: Path | str | None = None,
+                      tmp_env: tuple[str, str] | None = None):
     """``(tempdir, launcher)``: a script that runs ``executable`` under bubblewrap with the host
     read-only, /tmp and the CLI's own login/session stores writable, and the repository writable
     only in change mode. ``visible_repo`` optionally exposes it at ai-memory's repository path.
@@ -2079,12 +2176,22 @@ def _sandbox_launcher(cli: str, executable: str, repo: Path, mode: str,
         path = home / rel
         if path.exists():
             args += ["--bind", str(path), str(path)]
+    if review_tmp is not None:
+        args += ["--bind", str(review_tmp), str(review_tmp)]
     isolated = scratch or tempfile.TemporaryDirectory(prefix=f"hermes-{cli}-",
                                                        dir=os.environ.get("TMPDIR", "/tmp"))
     args += _secret_masks(cli, repo, Path(isolated.name), home)
     # Hermes points TMPDIR at its own (read-only here) scratch dir; workers need a writable one,
     # or every shell command they run fails before it starts.
-    args += ["--setenv", "TMPDIR", "/tmp", "--die-with-parent", "--chdir", str(visible_repo), executable]
+    if tmp_env is not None:
+        setenv_key, setenv_val = tmp_env
+    elif review_tmp is not None:
+        built_env = _environment(cli, review_tmp=review_tmp, home=str(home), openrouter_key="x")
+        setenv_key = "CLAUDE_CODE_TMPDIR" if "CLAUDE_CODE_TMPDIR" in built_env else "TMPDIR"
+        setenv_val = str(review_tmp)
+    else:
+        setenv_key, setenv_val = "TMPDIR", "/tmp"
+    args += ["--setenv", setenv_key, setenv_val, "--die-with-parent", "--chdir", str(visible_repo), executable]
     # A reused scratch dir may already hold the CLI's own config under its name (OpenCode).
     launcher = Path(isolated.name) / ("bin" if scratch else "") / cli
     launcher.parent.mkdir(exist_ok=True)
@@ -3448,6 +3555,7 @@ def dispatch(args: dict[str, Any]) -> dict[str, Any]:
     if label is not None:
         data["label"] = label
     _journal("task_started", {"task_id": task_id, "repository": str(repo), "mode": mode}, data)
+    _cleanup_stale_review_tmp()
     # Route selection runs in the request's profile/credential scope; the worker thread runs in a
     # copy of that context so its only auth work (the Jev handoff) stays in the same scope.
     try:
