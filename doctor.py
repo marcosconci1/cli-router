@@ -430,6 +430,72 @@ def _check_runtime_dir(home: Path | None) -> dict[str, str]:
         }
 
 
+DISK_WARN_BYTES = 2 * 1024**3
+DISK_FAIL_BYTES = 500 * 1024**2
+
+
+def _statvfs_free_bytes(path: str | os.PathLike[str]) -> int:
+    st = os.statvfs(path)
+    frsize = getattr(st, "f_frsize", 0)
+    bsize = getattr(st, "f_bsize", 0)
+    unit = (frsize if isinstance(frsize, int) and frsize > 0
+            else bsize if isinstance(bsize, int) and bsize > 0
+            else 1)
+    return int(st.f_bavail) * unit
+
+
+def _format_bytes(num_bytes: int) -> str:
+    if num_bytes >= 1024**3:
+        return f"{num_bytes / (1024**3):.1f} GB"
+    mb = num_bytes / (1024**2)
+    return f"{mb:.1f} MB" if mb % 1 else f"{int(mb)} MB"
+
+
+def _check_disk_headroom(home: str | os.PathLike[str] | None = None) -> dict[str, str]:
+    name = "disk-headroom"
+    try:
+        tmp_free = _statvfs_free_bytes("/tmp")
+        tmp_line = f"/tmp: {_format_bytes(tmp_free)} free"
+    except Exception as exc:
+        tmp_line = f"/tmp: unavailable ({type(exc).__name__})"
+
+    resolved_home = Path(home) if home is not None else _resolve_home(None)
+    if resolved_home is None:
+        return {
+            "name": name,
+            "status": "fail",
+            "hint": f"hermes home path cannot be resolved; set HERMES_HOME ({tmp_line})",
+        }
+    target = resolved_home / "runtime" / "cli-tasks"
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    try:
+        runtime_free = _statvfs_free_bytes(target)
+    except Exception as exc:
+        return {
+            "name": name,
+            "status": "fail",
+            "hint": f"runtime volume {target} disk check failed ({type(exc).__name__}); {tmp_line}",
+        }
+    runtime_free_text = _format_bytes(runtime_free)
+    if runtime_free < DISK_FAIL_BYTES:
+        status = "fail"
+        detail = f"runtime volume {target} has {runtime_free_text} free (< 500 MB minimum)"
+    elif runtime_free < DISK_WARN_BYTES:
+        status = "warn"
+        detail = f"runtime volume {target} has {runtime_free_text} free (< 2 GB warn threshold)"
+    else:
+        status = "ok"
+        detail = f"runtime volume {target} has {runtime_free_text} free"
+    return {
+        "name": name,
+        "status": status,
+        "hint": f"{detail}; {tmp_line}",
+    }
+
+
 def run_checks(home: str | os.PathLike[str] | None = None) -> list[dict[str, str]]:
     resolved_home = _resolve_home(home)
     checks: list[dict[str, str]] = []
@@ -444,6 +510,7 @@ def run_checks(home: str | os.PathLike[str] | None = None) -> list[dict[str, str
     checks.append(_check_plugin_wiring(resolved_home))
     checks.append(_check_quota_cache(resolved_home))
     checks.append(_check_runtime_dir(resolved_home))
+    checks.append(_check_disk_headroom(resolved_home))
     return checks
 
 
