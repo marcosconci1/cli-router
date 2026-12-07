@@ -102,6 +102,98 @@ class RoutePinTests(unittest.TestCase):
             raw = (Path(tmp) / "home" / "runtime" / "cli-tasks" / f"{result['task_id']}.json").read_text()
             self.assertNotIn("inspect the repo", raw)
 
+    def test_pinned_worker_keeps_independent_reviewer_pool(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test User"], check=True)
+            (repo / "README.md").write_text("hello\n")
+            subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+            routes = [
+                {"cli": "codex", "provider": "openai-codex", "account": "codex-acct",
+                 "model": "gpt-6-luna", "effort": "low"},
+                {"cli": "claude", "provider": "claude", "account": "claude-acct",
+                 "model": "claude-opus-5-5", "effort": "high"},
+                {"cli": "kimi", "provider": "kimi", "account": "kimi-acct",
+                 "model": "kimi-k5", "effort": "medium"},
+            ]
+            worker_queues = []
+            calls = []
+
+            class InlineThread:
+                def __init__(self, target=None, args=(), kwargs=None, name=None, daemon=None):
+                    self.target = target
+                    self.args = args
+                    self.kwargs = kwargs or {}
+                    if args and args[0] is tm._worker:
+                        worker_queues.append([(c["cli"], c["model"]) for c in args[6]])
+
+                def start(self):
+                    self.target(*self.args, **self.kwargs)
+
+            def fake_jev_choose(task, candidates, **kwargs):
+                if kwargs.get("purpose") != "review":
+                    raise AssertionError("Jev must not rank pinned worker routes")
+                return list(candidates)
+
+            def fake_run_candidate(candidate, task, repo_path, mode, task_id, criteria, openrouter_key, **kwargs):
+                role = kwargs.get("role", "worker")
+                calls.append((role, candidate["cli"], candidate["model"]))
+                summary = "VERDICT: PASS" if role == "verify" else "analysis complete"
+                return {
+                    "outcome": "needs_verification",
+                    "summary": summary,
+                    "ai_memory": {"workstream_id": "ws-pin", "latest_sequence": len(calls)},
+                }
+
+            old_root = tm._root
+            tm._root = lambda: root / "home"
+            try:
+                with patch.object(tm.ai_memory_bridge, "verify_runtime"), \
+                     patch.object(tm, "_quota", return_value={"fresh": True, "cache": {}}), \
+                     patch.object(tm, "_subscriptions", return_value=routes), \
+                     patch.object(tm, "_installed_models", return_value={}), \
+                     patch.object(tm, "_worker_capable", side_effect=lambda candidates: candidates), \
+                     patch.object(tm, "_provider_toggles", return_value={"kimi": False}), \
+                     patch.object(tm, "_independent_review_enabled", return_value=True), \
+                     patch.object(tm, "_jev_choose", side_effect=fake_jev_choose), \
+                     patch.object(tm, "_free_models", return_value=[]), \
+                     patch.object(tm, "_run_candidate", side_effect=fake_run_candidate), \
+                     patch.object(tm.threading, "Thread", InlineThread):
+                    result = tm.dispatch({
+                        "action": "submit",
+                        "repository": str(repo),
+                        "task": "inspect the repo",
+                        "mode": "analysis",
+                        "acceptance_criteria": [{"type": "git_diff_clean"}],
+                        "cli": "codex",
+                        "model": "gpt-6-luna",
+                    })
+                data = tm._read(result["task_id"])
+            finally:
+                tm._root = old_root
+
+            self.assertEqual(result["state"], "queued")
+            self.assertEqual(result["candidate_count"], 1)
+            self.assertEqual(worker_queues, [[("codex", "gpt-6-luna")]])
+            self.assertEqual([c for c in calls if c[0] == "worker"], [("worker", "codex", "gpt-6-luna")])
+            self.assertEqual(data["state"], "completed")
+            external = data["verification"]["external"]
+            self.assertTrue(external["complete"])
+            self.assertTrue(external["passed"])
+            reviews = external["reviews"]
+            self.assertEqual(len(reviews), 2)
+            self.assertTrue(all(r["passed"] and r["verdict"] == "PASS" for r in reviews))
+            self.assertEqual(
+                {(r["route"]["cli"], r["route"]["model"]) for r in reviews},
+                {("codex", "gpt-6-luna"), ("claude", "claude-opus-5-5")},
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

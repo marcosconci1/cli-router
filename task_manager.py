@@ -2672,7 +2672,8 @@ def _candidate_has_quota(candidate: dict[str, Any]) -> bool:
 
 
 def _worker(task_id: str, repo: Path, task: str, mode: str, criteria: list[dict[str, str]],
-            candidates: list[dict[str, Any]], openrouter_key: str | None, lock_handle=None) -> None:
+            candidates: list[dict[str, Any]], openrouter_key: str | None, lock_handle=None, *,
+            review_candidates: list[dict[str, Any]] | None = None) -> None:
     data = _read(task_id) or {}
     memory_mode = (data.get("ai_memory") or {}).get("mode", "managed")
     branch = data.get("branch") if mode == "change" else None
@@ -2871,7 +2872,9 @@ def _worker(task_id: str, repo: Path, task: str, mode: str, criteria: list[dict[
                     _transition(data, "external_verifying", "external_verification_started",
                                 attempt=attempt_index + 1)
                     external = _external_verification(
-                        task_id, repo, task, criteria, candidates, candidate, openrouter_key,
+                        task_id, repo, task, criteria,
+                        candidates if review_candidates is None else review_candidates,
+                        candidate, openrouter_key,
                         attempt_index + 1, memory_mode=memory_mode, base_head=before, branch=branch)
                     latest_record = _read(task_id) or {}
                     for key in ("events", "route_warnings", "degraded"):
@@ -3466,6 +3469,7 @@ def _start_submission(repo: Path, task: str, mode: str, criteria: list[dict[str,
             quota = _quota(refresh=True)
         subscription_candidates = _worker_capable(_subscriptions(quota, _installed_models()))
         subscription_candidates = _filter_candidates_by_toggle(subscription_candidates, task_id=task_id, in_memory_data=data)
+        review_candidates: list[dict[str, Any]] | None = None
         if pin_cli or pin_model:
             pinned, unmatched = [], sorted({f"{c.get('cli')}/{c.get('model')}" for c in subscription_candidates})
             for c in subscription_candidates:
@@ -3485,6 +3489,7 @@ def _start_submission(repo: Path, task: str, mode: str, criteria: list[dict[str,
                 _notify_error_if_needed(data)
                 return {**data, "owner_token": owner_token}
             subscription_ranked = pinned
+            review_candidates = list(subscription_candidates)
             free_candidates = []
         else:
             _transition(data, "subscription_routing", "subscription_routing_started",
@@ -3555,8 +3560,10 @@ def _start_submission(repo: Path, task: str, mode: str, criteria: list[dict[str,
     # Run in a copy of the request's context: the multiplexed gateway selects the profile through a
     # context variable, and without it the worker's Jev handoff read the root config and every
     # failover stopped at "Jev is not configured for the pinned OpenRouter model".
+    worker_kwargs = {"review_candidates": review_candidates} if review_candidates is not None else None
     thread = threading.Thread(target=contextvars.copy_context().run,
                               args=(_worker, task_id, repo, task, mode, criteria, candidates, openrouter_key, repo_lock),
+                              kwargs=worker_kwargs,
                               name=f"cli-router-{task_id[:8]}", daemon=True)
     with _LOCK:
         _THREADS[task_id] = thread
