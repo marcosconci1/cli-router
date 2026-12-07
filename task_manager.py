@@ -1831,8 +1831,11 @@ def _run_candidate(candidate: dict[str, Any], task: str, repo: Path, mode: str, 
         try:
             stream_name = ai_memory_bridge.workstream_name(task_id)
             stream_id = ai_memory_bridge.find_workstream(memory_repo, stream_name)
-            sequence = ai_memory_bridge.verify_attempt(memory_repo, stream_id, task_id, attempt_index,
-                                                       cli=cli, run_stderr=completed.stderr or "")
+            hook_evidence: dict[str, Any] = {}
+            sequence = ai_memory_bridge.verify_attempt(
+                memory_repo, stream_id, task_id, attempt_index,
+                cli=cli, run_stderr=completed.stderr or "",
+                evidence=hook_evidence)
         except ai_memory_bridge.AiMemoryError as exc:
             reason = _safe_text(str(exc), 300)
             if terminal_override == "timeout":
@@ -1844,6 +1847,13 @@ def _run_candidate(candidate: dict[str, Any], task: str, repo: Path, mode: str, 
                     "reason": reason, "stdout": output, "stderr": err}
         memory_ref = {"workstream_id": stream_id, "workstream_name": stream_name,
                       "latest_sequence": sequence}
+        hook_sid = hook_evidence.get("agy_hook_session_id")
+        if isinstance(hook_sid, str) and hook_sid:
+            memory_ref["hook_session"] = {
+                "session_id": hook_sid,
+                "workstream_id": stream_id,
+                "attempt_marker": f"Code task {task_id} attempt {attempt_index}",
+            }
     if terminal_override == "timeout":
         return {"outcome": "timeout", "returncode": completed.returncode,
                 "reason": "worker exceeded the 30 minute task limit", "ai_memory": memory_ref}
@@ -2513,6 +2523,29 @@ def _degraded_review_pool(available: list[dict[str, Any]]) -> list[dict[str, Any
     return pool
 
 
+def _verified_hook_session_id(memory: dict[str, Any] | None, stream_id: str | None,
+                              expected_marker: str | None) -> str | None:
+    if not isinstance(memory, dict) or not stream_id or not expected_marker:
+        return None
+    hook = memory.get("hook_session")
+    if not isinstance(hook, dict):
+        return None
+    if hook.get("workstream_id") != stream_id or hook.get("attempt_marker") != expected_marker:
+        return None
+    sid = hook.get("session_id")
+    return sid if isinstance(sid, str) and sid else None
+
+
+def _read_memory_context(repo: Path, stream_id: str, *, required_marker: str | None = None,
+                         memory: dict[str, Any] | None = None) -> tuple[str, int]:
+    hook_sid = _verified_hook_session_id(memory, stream_id, required_marker)
+    if hook_sid is not None:
+        return ai_memory_bridge.read_context_with_wait(
+            repo, stream_id, required_marker=required_marker, hook_session_id=hook_sid)
+    return ai_memory_bridge.read_context_with_wait(
+        repo, stream_id, required_marker=required_marker)
+
+
 def _external_verification(task_id: str, repo: Path, task: str,
                            criteria: list[dict[str, str]], candidates: list[dict[str, Any]],
                            implementer: dict[str, Any], openrouter_key: str | None,
@@ -2554,8 +2587,8 @@ def _external_verification(task_id: str, repo: Path, task: str,
             try:
                 memory = pending_handoff.get("ai_memory") or {}
                 marker = f"Code task {task_id} attempt {pending_handoff['attempt_index']}"
-                context, _ = ai_memory_bridge.read_context_with_wait(
-                    repo, memory["workstream_id"], required_marker=marker)
+                context, _ = _read_memory_context(
+                    repo, memory["workstream_id"], required_marker=marker, memory=memory)
                 if marker not in context:
                     raise RuntimeError("prior review attempt is absent from canonical memory")
             except Exception as exc:
@@ -2775,12 +2808,13 @@ def _worker(task_id: str, repo: Path, task: str, mode: str, criteria: list[dict[
                         raise RuntimeError("ai-memory bridge module is unavailable")
                     ai_memory_bridge.verify_runtime(repo)
                     if prior_stream:
-                        expected = (data.get("ai_memory") or {}).get("last_attempt_marker")
+                        memory_meta = data.get("ai_memory") or {}
+                        expected = memory_meta.get("last_attempt_marker")
                         if not expected:
                             raise ai_memory_bridge.AiMemoryError(
                                 "prior attempt is absent from canonical memory; failover stopped")
-                        memory_context, _ = ai_memory_bridge.read_context_with_wait(
-                            repo, prior_stream, required_marker=expected)
+                        memory_context, _ = _read_memory_context(
+                            repo, prior_stream, required_marker=expected, memory=memory_meta)
                         coordinator_checkpoint = json.dumps({
                             "task_id": task_id,
                             "prior_attempts": attempts[-5:],
@@ -2827,6 +2861,8 @@ def _worker(task_id: str, repo: Path, task: str, mode: str, criteria: list[dict[
                 marker = f"Code task {task_id} attempt {attempt_index}"
                 data["ai_memory"].update(memory_ref, state="synced", last_attempt=attempt_index,
                                          last_attempt_marker=marker)
+                if "hook_session" not in memory_ref:
+                    data["ai_memory"].pop("hook_session", None)
             elif candidate_memory_mode == "standalone":
                 data["ai_memory"].update(state="standalone")
             elif outcome_kind != "memory_blocked":
@@ -2894,6 +2930,8 @@ def _worker(task_id: str, repo: Path, task: str, mode: str, criteria: list[dict[
                         data["ai_memory"].update(
                             external_memory, state="synced", last_attempt=review_attempt,
                             last_attempt_marker=f"Code task {task_id} attempt {review_attempt}")
+                        if "hook_session" not in external_memory:
+                            data["ai_memory"].pop("hook_session", None)
                     last_checks["independent_checks_passed"] = external.get("passed") is True
                     if not last_checks["independent_checks_passed"]:
                         external_failed = external.get(
@@ -3000,9 +3038,11 @@ def _worker(task_id: str, repo: Path, task: str, mode: str, criteria: list[dict[
                 if next_candidate and outcome_kind != "pricing_or_capability_changed":
                     _transition(data, "handoff", "handoff_started", attempt=attempt_index)
                     try:
-                        expected = (data.get("ai_memory") or {}).get("last_attempt_marker")
-                        handoff_context, sequence = ai_memory_bridge.read_context_with_wait(
-                            repo, memory_ref["workstream_id"], required_marker=expected)
+                        memory_meta = data.get("ai_memory") or {}
+                        expected = memory_meta.get("last_attempt_marker")
+                        stream_id = memory_meta.get("workstream_id") or memory_ref["workstream_id"]
+                        handoff_context, sequence = _read_memory_context(
+                            repo, stream_id, required_marker=expected, memory=memory_meta)
                     except Exception as exc:
                         _record_attempt_unconfirmed(data, str(exc))
                         _transition(data, "blocked", "task_blocked",

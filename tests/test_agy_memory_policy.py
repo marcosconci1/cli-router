@@ -1,4 +1,5 @@
 """AGY participates fully in managed ai-memory attempts and handoffs."""
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch, call
@@ -6,6 +7,7 @@ from unittest.mock import Mock, patch, call
 import pytest
 
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -243,3 +245,247 @@ def test_status_view_keeps_long_summaries():
     view = tm._status_view({"task_id": TASK_ID, "state": "succeeded", "summary": long_summary,
                             "events": []}, include_history=True)
     assert view["summary"].endswith("VERDICT: PASS")
+
+
+def test_verified_agy_hook_supplies_handoff_context_across_worker_failover(tmp_path):
+    """End-to-end: AGY hook-only attempt carries its verified association from launch to failover context read."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    stream_id = "11111111-1111-1111-1111-111111111111"
+    session_id = "7c4c2d96-6d6d-440f-b686-5f353fc88cf9"
+    marker1 = f"Code task {TASK_ID} attempt 1"
+    marker2 = f"Code task {TASK_ID} attempt 2"
+    hook_page = f"# Session\n\n## Prompts\n\n1. {marker1}. Inspect and fix.\n\n## Raw observations\n"
+    ledger_rows = []
+    read_page_calls = []
+
+    def fake_memory_cmd(args, _cwd, timeout=20):
+        if args[0] == "workstream-search":
+            if args[-1].startswith('"'):
+                needle = args[-1].strip('"')
+                return tm.json.dumps([r for r in ledger_rows if needle in r["content"]])
+            return tm.json.dumps(ledger_rows)
+        if args[0] == "read-page":
+            read_page_calls.append(args)
+            if args == ["read-page", "--path", f"sessions/{session_id}.md"]:
+                return hook_page
+            raise tm.ai_memory_bridge.AiMemoryError("unexpected page")
+        raise AssertionError(args)
+
+    class FakeProc:
+        def __init__(self, returncode, stdout, stderr, on_finish=None):
+            self.returncode = returncode
+            self._stdout = stdout
+            self._stderr = stderr
+            self._on_finish = on_finish
+
+        def communicate(self, input=None, timeout=None):
+            if self._on_finish:
+                self._on_finish()
+            return self._stdout, self._stderr
+
+    procs = iter([
+        # Attempt 1: AGY hits quota limit, persists prompt only via hook session
+        FakeProc(1, "", f"429 quota exceeded\nfinalized the antigravity-cli session {session_id}\n"),
+        # Attempt 2: Codex succeeds and writes attempt 2 to ledger
+        FakeProc(0, "fixed", "", on_finish=lambda: ledger_rows.append(
+            {"sequence": 1, "agent": "codex", "kind": "message", "role": "user",
+             "content": f"{marker2}. Inspect and fix."})),
+    ])
+
+    class FakeLease:
+        fd = -1
+        fds = ()
+        def close(self):
+            pass
+
+    checks = {"checks": {"diff": {"ok": True}}, "changed_files": ["change.py"], "head_unchanged": False}
+    read_context_calls = []
+    real_read_with_wait = tm.ai_memory_bridge.read_context_with_wait
+
+    def spy_read_with_wait(*args, **kwargs):
+        read_context_calls.append((args, kwargs))
+        return real_read_with_wait(*args, **kwargs)
+
+    patches = [
+        patch.dict("os.environ", {"AI_MEMORY_AUTH_TOKEN": "mock-token"}),
+        patch.object(tm, "_root", return_value=tmp_path / "state"),
+        patch.object(tm, "_lock_path", return_value=tmp_path / "repo.lock"),
+        patch.object(tm, "_candidate_has_quota", return_value=True),
+        patch.object(tm, "_git_readonly", return_value=SimpleNamespace(stdout="head")),
+        patch.object(tm, "_git_changed_paths", return_value=[]),
+        patch.object(tm, "_path_digests", return_value={}),
+        patch.object(tm, "_independent_checks", return_value=checks),
+        patch.object(tm, "_acceptance", return_value={"passed": True}),
+        patch.object(tm, "_independent_review_enabled", return_value=False),
+        patch.object(tm, "_record_quota_cooldown"),
+        patch.object(tm, "_sandbox_launcher", side_effect=lambda cli, exe, *_a, **_k: (None, exe)),
+        patch.object(tm, "_installed_cli", side_effect=lambda cli: f"/usr/bin/{cli}"),
+        patch.object(tm.worker_resources, "scope_command", side_effect=lambda cmd, *_a, **_k: cmd),
+        patch.object(tm.worker_resources, "acquire", return_value=FakeLease()),
+        patch.object(tm.subprocess, "Popen", side_effect=lambda *_a, **_k: next(procs)),
+        patch.object(tm.ai_memory_bridge, "_cli", return_value="/usr/bin/ai-memory"),
+        patch.object(tm.ai_memory_bridge, "verify_runtime"),
+        patch.object(tm.ai_memory_bridge, "find_workstream", return_value=stream_id),
+        patch.object(tm.ai_memory_bridge, "_command", side_effect=fake_memory_cmd),
+        patch.object(tm.ai_memory_bridge.time, "sleep"),
+        patch.object(tm.ai_memory_bridge, "read_context_with_wait", side_effect=spy_read_with_wait),
+    ]
+    with ExitStack() as stack:
+        for p in patches:
+            stack.enter_context(p)
+        handoff = stack.enter_context(patch.object(tm, "_jev_handoff", return_value=True))
+        tm._write(TASK_ID, {"task_id": TASK_ID, "state": "queued", "ai_memory": {"mode": "managed"}})
+        tm._worker(TASK_ID, repo, "inspect and fix", "change", [], [AGY, CODEX], None)
+        result = tm._read(TASK_ID)
+
+    assert result["state"] == "completed"
+    assert len(result["attempts"]) == 2
+    assert result["attempts"][0]["ai_memory"]["hook_session"] == {
+        "session_id": session_id,
+        "workstream_id": stream_id,
+        "attempt_marker": marker1,
+    }
+    # Both handoff assessment and next-attempt context read received the exact verified hook session
+    assert len(read_context_calls) == 2
+    for _args, kwargs in read_context_calls:
+        assert kwargs == {"required_marker": marker1, "hook_session_id": session_id}
+    handoff.assert_called_once()
+    assert marker1 in handoff.call_args.args[4]
+    assert tm.ai_memory_bridge.context_is_safe(handoff.call_args.args[4])
+    # Only the single verified session page was ever read
+    assert all(call == ["read-page", "--path", f"sessions/{session_id}.md"] for call in read_page_calls)
+    # Subsequent ledger-backed attempt cleared the stale hook_session
+    assert "hook_session" not in result["ai_memory"]
+
+
+def test_verified_agy_hook_supplies_handoff_context_across_chained_review(tmp_path):
+    """End-to-end: AGY hook-only reviewer carries its verified association across chained review rotation."""
+    task_id = "b" * 32
+    stream_id = "22222222-2222-2222-2222-222222222222"
+    session_id = "7c4c2d96-6d6d-440f-b686-5f353fc88cf9"
+    marker1 = f"Code task {task_id} attempt 1"
+    marker2 = f"Code task {task_id} attempt 2"
+    marker3 = f"Code task {task_id} attempt 3"
+    marker4 = f"Code task {task_id} attempt 4"
+    # Prior-attempt-only ledger rows (attempt 1 implementer only)
+    ledger_rows = [{"sequence": 1, "agent": "codex", "kind": "message", "role": "user",
+                    "content": f"{marker1}. Implement feature."}]
+    hook_page = f"# Session\n\n## Prompts\n\n1. {marker2}. Independently verify.\n\n## Raw observations\n"
+
+    def fake_memory_cmd(args, _cwd, timeout=20):
+        if args[0] == "workstream-search":
+            if args[-1].startswith('"'):
+                needle = args[-1].strip('"')
+                return tm.json.dumps([r for r in ledger_rows if needle in r["content"]])
+            return tm.json.dumps(ledger_rows)
+        if args[0] == "read-page":
+            if args == ["read-page", "--path", f"sessions/{session_id}.md"]:
+                return hook_page
+            raise tm.ai_memory_bridge.AiMemoryError("unexpected page")
+        raise AssertionError(args)
+
+    class FakeProc:
+        def __init__(self, returncode, stdout, stderr, on_finish=None):
+            self.returncode = returncode
+            self._stdout = stdout
+            self._stderr = stderr
+            self._on_finish = on_finish
+
+        def communicate(self, input=None, timeout=None):
+            if self._on_finish:
+                self._on_finish()
+            return self._stdout, self._stderr
+
+    procs = iter([
+        # Reviewer 1 (AGY, attempt 2): quota_limited, hook-only prompt (no attempt 2 ledger row)
+        FakeProc(1, "", f"429 quota exceeded\nfinalized the antigravity-cli session {session_id}\n"),
+        # Reviewer 2 (Codex, attempt 3): passes
+        FakeProc(0, "VERDICT: PASS", "", on_finish=lambda: ledger_rows.append(
+            {"sequence": 2, "agent": "codex", "kind": "message", "role": "user",
+             "content": f"{marker3}. Verify."})),
+        # Reviewer 3 (Kimi, attempt 4): passes
+        FakeProc(0, "VERDICT: PASS", "", on_finish=lambda: ledger_rows.append(
+            {"sequence": 3, "agent": "kimi", "kind": "message", "role": "user",
+             "content": f"{marker4}. Verify."})),
+    ])
+
+    class FakeLease:
+        fd = -1
+        fds = ()
+        def close(self):
+            pass
+
+    read_context_calls = []
+    real_read_with_wait = tm.ai_memory_bridge.read_context_with_wait
+
+    def spy_read_with_wait(*args, **kwargs):
+        read_context_calls.append((args, kwargs))
+        return real_read_with_wait(*args, **kwargs)
+
+    routes = [AGY, CODEX, KIMI]
+    patches = [
+        patch.dict("os.environ", {"AI_MEMORY_AUTH_TOKEN": "mock-token"}),
+        patch.object(tm, "_candidate_has_quota", return_value=True),
+        patch.object(tm, "_jev_choose", side_effect=lambda _task, candidates, **_kwargs: candidates),
+        patch.object(tm, "_record_quota_cooldown"),
+        patch.object(tm, "_sandbox_launcher", side_effect=lambda cli, exe, *_a, **_k: (None, exe)),
+        patch.object(tm, "_installed_cli", side_effect=lambda cli: f"/usr/bin/{cli}"),
+        patch.object(tm.worker_resources, "scope_command", side_effect=lambda cmd, *_a, **_k: cmd),
+        patch.object(tm.worker_resources, "acquire", return_value=FakeLease()),
+        patch.object(tm.subprocess, "Popen", side_effect=lambda *_a, **_k: next(procs)),
+        patch.object(tm.ai_memory_bridge, "_cli", return_value="/usr/bin/ai-memory"),
+        patch.object(tm.ai_memory_bridge, "verify_runtime"),
+        patch.object(tm.ai_memory_bridge, "find_workstream", return_value=stream_id),
+        patch.object(tm.ai_memory_bridge, "_command", side_effect=fake_memory_cmd),
+        patch.object(tm.ai_memory_bridge.time, "sleep"),
+        patch.object(tm.ai_memory_bridge, "read_context_with_wait", side_effect=spy_read_with_wait),
+    ]
+    with ExitStack() as stack:
+        for p in patches:
+            stack.enter_context(p)
+        review = tm._external_verification(
+            task_id, tmp_path, "review", [], routes, CODEX, None, 2, memory_mode="managed")
+
+    assert review["passed"] is True
+    assert review["complete"] is True
+    assert len(review["reviews"]) == 3
+    assert review["reviews"][0]["ai_memory"]["hook_session"] == {
+        "session_id": session_id,
+        "workstream_id": stream_id,
+        "attempt_marker": marker2,
+    }
+    assert len(read_context_calls) == 1
+    assert read_context_calls[0][1] == {"required_marker": marker2, "hook_session_id": session_id}
+
+
+def test_verified_agy_hook_supplies_handoff_context_fails_closed_on_missing_or_stale_hook_ref(tmp_path):
+    task_id = "c" * 32
+    stream_id = "33333333-3333-3333-3333-333333333333"
+    session_id = "7c4c2d96-6d6d-440f-b686-5f353fc88cf9"
+    marker1 = f"Code task {task_id} attempt 1"
+    marker2 = f"Code task {task_id} attempt 2"
+
+    # Mismatched workstream_id or attempt_marker is rejected by router metadata check
+    assert tm._verified_hook_session_id(
+        {"hook_session": {"session_id": session_id, "workstream_id": "other", "attempt_marker": marker1}},
+        stream_id, marker1) is None
+    assert tm._verified_hook_session_id(
+        {"hook_session": {"session_id": session_id, "workstream_id": stream_id, "attempt_marker": marker1}},
+        stream_id, marker2) is None
+    assert tm._verified_hook_session_id({}, stream_id, marker1) is None
+
+    # Chained review fails closed when hook_session is stale for attempt 2 and ledger is empty
+    stale_mem = {
+        "workstream_id": stream_id,
+        "hook_session": {"session_id": session_id, "workstream_id": stream_id, "attempt_marker": marker1},
+    }
+    with patch.object(tm, "_candidate_has_quota", return_value=True), \
+         patch.object(tm, "_jev_choose", side_effect=lambda _task, candidates, **_kwargs: candidates), \
+         patch.object(tm, "_run_candidate", return_value={"outcome": "quota_limited", "ai_memory": stale_mem}), \
+         patch.object(tm.ai_memory_bridge, "_command", return_value="[]"), \
+         patch.object(tm.ai_memory_bridge, "CONTEXT_WAIT_BUDGET_SECONDS", 0):
+        review = tm._external_verification(
+            task_id, tmp_path, "review", [], [AGY, CODEX, KIMI], CODEX, None, 2, memory_mode="managed")
+    assert review["passed"] is False
+    assert review["worker_outcome"] == "memory_blocked"

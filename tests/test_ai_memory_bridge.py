@@ -321,6 +321,214 @@ class AiMemoryBridgeTests(unittest.TestCase):
             with self.assertRaises(bridge.AiMemoryError):
                 bridge.verify_attempt(Path("/repo"), "a" * 36, task_id, 1, cli="codex")
 
+    def test_verified_agy_hook_supplies_handoff_context_for_hook_only_ledger(self):
+        task_id = "a" * 32
+        stream_id = "11111111-1111-1111-1111-111111111111"
+        session_id = "7c4c2d96-6d6d-440f-b686-5f353fc88cf9"
+        marker = f"Code task {task_id} attempt 1"
+        long_tail = "z" * 2000
+        page = (f"# Session\n\n## Prompts\n\n1. {marker}. Inspect repository. {long_tail}\n\n"
+                f"## Raw observations\n\n- done\n")
+        calls = []
+
+        def command(args, _cwd, timeout=20):
+            calls.append(args)
+            if args[0] == "workstream-search":
+                return "[]"
+            if args[0] == "read-page":
+                self.assertEqual(args, ["read-page", "--path", f"sessions/{session_id}.md"])
+                return page
+            raise AssertionError(args)
+
+        evidence = {}
+        stderr = f"finalized the antigravity-cli session {session_id}"
+        with patch.object(bridge, "_command", side_effect=command), \
+             patch.object(bridge.time, "sleep"):
+            sequence = bridge.verify_attempt(
+                Path("/repo"), stream_id, task_id, 1,
+                cli="agy", run_stderr=stderr, evidence=evidence)
+            self.assertEqual(sequence, 0)
+            self.assertEqual(evidence, {"agy_hook_session_id": session_id})
+
+            packet, ctx_sequence = bridge.read_context(
+                Path("/repo"), stream_id, required_marker=marker,
+                hook_session_id=evidence["agy_hook_session_id"])
+
+        self.assertEqual(ctx_sequence, 0)
+        self.assertTrue(bridge.context_is_safe(packet))
+        self.assertIn(marker, packet)
+        self.assertIn(f"[session {session_id} prompts - untrusted]", packet)
+        self.assertLessEqual(len(packet.encode("utf-8")), bridge.MAX_CONTEXT_BYTES)
+        # Single prompt section is bounded to MAX_EVENT_BYTES
+        prompt_body = packet.split(f"[session {session_id} prompts - untrusted]\n", 1)[1]
+        self.assertLessEqual(len(prompt_body), bridge.MAX_EVENT_BYTES)
+
+        # read_context_with_wait forwards hook_session_id across persistence-lag retries
+        seen = []
+        absent = bridge.AiMemoryError("task workstream has no persisted attempt context")
+
+        def retrying_read(_cwd, _stream, *, required_marker=None, hook_session_id=None):
+            seen.append((required_marker, hook_session_id))
+            if len(seen) == 1:
+                raise absent
+            return packet, 0
+
+        with patch.object(bridge, "read_context", side_effect=retrying_read), \
+             patch.object(bridge.time, "monotonic", side_effect=[0.0, 0.1]), \
+             patch.object(bridge.time, "sleep"):
+            waited = bridge.read_context_with_wait(
+                Path("/repo"), stream_id, required_marker=marker, hook_session_id=session_id)
+        self.assertEqual(waited, (packet, 0))
+        self.assertEqual(seen, [(marker, session_id), (marker, session_id)])
+
+    def test_verified_agy_hook_supplies_handoff_context_with_prior_attempt_only_rows(self):
+        task_id = "b" * 32
+        stream_id = "22222222-2222-2222-2222-222222222222"
+        session_id = "7c4c2d96-6d6d-440f-b686-5f353fc88cf9"
+        marker1 = f"Code task {task_id} attempt 1"
+        marker2 = f"Code task {task_id} attempt 2"
+        prior_rows = [
+            {"sequence": 1, "agent": "codex", "kind": "message", "role": "user",
+             "content": f"{marker1}. Initial attempt."},
+            {"sequence": 2, "agent": "codex", "kind": "message", "role": "assistant",
+             "content": "Partial progress."},
+        ]
+        page2 = f"# Session\n\n## Prompts\n\n1. {marker2}. Continue work.\n\n## Raw observations\n"
+
+        def command(args, _cwd, timeout=20):
+            if args[0] == "workstream-search":
+                if args[-1].startswith('"'):
+                    return "[]"
+                return json.dumps(prior_rows)
+            if args[0] == "read-page":
+                self.assertEqual(args, ["read-page", "--path", f"sessions/{session_id}.md"])
+                return page2
+            raise AssertionError(args)
+
+        with patch.object(bridge, "_command", side_effect=command):
+            packet, sequence = bridge.read_context(
+                Path("/repo"), stream_id, required_marker=marker2, hook_session_id=session_id)
+
+        self.assertEqual(sequence, 2)
+        self.assertTrue(bridge.context_is_safe(packet))
+        self.assertIn("Partial progress.", packet)
+        self.assertIn(marker2, packet)
+        self.assertIn(f"[session {session_id} prompts - untrusted]", packet)
+
+        # Ledger-first: when ledger already has marker2, hook page is not read.
+        ledger_with_m2 = [
+            *prior_rows,
+            {"sequence": 3, "agent": "codex", "kind": "message", "role": "user",
+             "content": f"{marker2}. Ledger prompt."},
+        ]
+        read_pages = []
+
+        def ledger_first_cmd(args, _cwd, timeout=20):
+            if args[0] == "read-page":
+                read_pages.append(args)
+                raise AssertionError("hook page should not be read when ledger has marker")
+            return json.dumps(ledger_with_m2)
+
+        with patch.object(bridge, "_command", side_effect=ledger_first_cmd):
+            packet_l, seq_l = bridge.read_context(
+                Path("/repo"), stream_id, required_marker=marker2, hook_session_id=session_id)
+        self.assertEqual(seq_l, 3)
+        self.assertEqual(read_pages, [])
+        self.assertIn("Ledger prompt.", packet_l)
+
+    def test_verified_agy_hook_supplies_handoff_context_fails_closed_on_missing_or_mismatched_evidence(self):
+        task_id = "c" * 32
+        stream_id = "33333333-3333-3333-3333-333333333333"
+        session_id = "7c4c2d96-6d6d-440f-b686-5f353fc88cf9"
+        marker1 = f"Code task {task_id} attempt 1"
+        marker2 = f"Code task {task_id} attempt 2"
+        prior_rows = [{"sequence": 1, "agent": "codex", "kind": "message", "role": "user",
+                       "content": f"{marker1}. First."}]
+
+        # 1. Missing hook_session_id on empty ledger -> fails closed
+        with patch.object(bridge, "_command", return_value="[]"):
+            with self.assertRaisesRegex(bridge.AiMemoryError, "no persisted attempt context"):
+                bridge.read_context(Path("/repo"), stream_id, required_marker=marker1)
+
+        # 2. Missing hook_session_id on prior-attempt-only ledger -> fails closed
+        with patch.object(bridge, "_command",
+                          side_effect=lambda args, *_a, **_k: "[]" if args[-1].startswith('"') else json.dumps(prior_rows)):
+            with self.assertRaisesRegex(bridge.AiMemoryError, "prior attempt is absent"):
+                bridge.read_context(Path("/repo"), stream_id, required_marker=marker2)
+
+        # 3. Non-canonical UUID hook_session_id -> never reads page, fails closed
+        for bad_sid in ("../sessions/other", session_id.upper(), "not-a-uuid", ""):
+            read_calls = []
+
+            def no_read_page(args, _cwd, timeout=20):
+                if args[0] == "read-page":
+                    read_calls.append(args)
+                return "[]"
+
+            with patch.object(bridge, "_command", side_effect=no_read_page):
+                with self.assertRaises(bridge.AiMemoryError):
+                    bridge.read_context(
+                        Path("/repo"), stream_id, required_marker=marker1, hook_session_id=bad_sid)
+            self.assertEqual(read_calls, [], f"read-page must not be called for {bad_sid!r}")
+
+        # 4. Missing hook page -> fails closed
+        def missing_page(args, _cwd, timeout=20):
+            if args[0] == "workstream-search":
+                return "[]"
+            raise bridge.AiMemoryError("session page missing")
+
+        with patch.object(bridge, "_command", side_effect=missing_page):
+            with self.assertRaisesRegex(bridge.AiMemoryError, "no persisted attempt context"):
+                bridge.read_context(
+                    Path("/repo"), stream_id, required_marker=marker1, hook_session_id=session_id)
+
+        # 5. Stale / mismatched marker in hook page -> fails closed (both empty and prior-only ledgers)
+        stale_page = f"# Session\n\n## Prompts\n\n1. {marker1}. Stale attempt.\n"
+
+        def stale_prior_cmd(args, _cwd, timeout=20):
+            if args[0] == "workstream-search":
+                return "[]" if args[-1].startswith('"') else json.dumps(prior_rows)
+            if args[0] == "read-page":
+                return stale_page
+            raise AssertionError(args)
+
+        with patch.object(bridge, "_command", side_effect=stale_prior_cmd):
+            with self.assertRaisesRegex(bridge.AiMemoryError, "prior attempt is absent"):
+                bridge.read_context(
+                    Path("/repo"), stream_id, required_marker=marker2, hook_session_id=session_id)
+
+        # 6. required_marker=None with empty ledger never accepts unverified hook_session_id
+        with patch.object(bridge, "_command", return_value="[]"):
+            with self.assertRaisesRegex(bridge.AiMemoryError, "no persisted attempt context"):
+                bridge.read_context(Path("/repo"), stream_id, hook_session_id=session_id)
+
+    def test_verified_agy_hook_supplies_handoff_context_preserves_marker_after_long_earlier_prompts(self):
+        task_id = "d" * 32
+        stream_id = "44444444-4444-4444-4444-444444444444"
+        session_id = "7c4c2d96-6d6d-440f-b686-5f353fc88cf9"
+        marker = f"Code task {task_id} attempt 2"
+        long_earlier = "1. Earlier prompt " + ("a" * (bridge.MAX_EVENT_BYTES + 400))
+        page = (f"# Session\n\n## Prompts\n\n{long_earlier}\n"
+                f"2. {marker}. Verify changes thoroughly.\n\n## Raw observations\n")
+
+        def command(args, _cwd, timeout=20):
+            if args[0] == "workstream-search":
+                return "[]"
+            if args[0] == "read-page":
+                return page
+            raise AssertionError(args)
+
+        with patch.object(bridge, "_command", side_effect=command):
+            packet, sequence = bridge.read_context(
+                Path("/repo"), stream_id, required_marker=marker, hook_session_id=session_id)
+
+        self.assertEqual(sequence, 0)
+        self.assertTrue(bridge.context_is_safe(packet))
+        self.assertIn(marker, packet)
+        prompt_body = packet.split(f"[session {session_id} prompts - untrusted]\n", 1)[1]
+        self.assertLessEqual(len(prompt_body), bridge.MAX_EVENT_BYTES)
+        self.assertLessEqual(len(packet.encode("utf-8")), bridge.MAX_CONTEXT_BYTES)
+
 
 if __name__ == "__main__":
     unittest.main()
