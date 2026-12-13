@@ -27,7 +27,7 @@ If you need live AGY quota numbers, add your own fetcher module as `quota_provid
 
 ## Ranking
 
-* Default: candidates rank by a public coding benchmark index shipped in `benchmarks/`. Cost breaks ties.
+* Default: candidates rank by a public coding benchmark index shipped in `benchmarks/` (creative, UI, and document tasks also use Design Arena ELO evidence when available in the OpenRouter catalog). Cost breaks ties.
 * Optional: the Jev decision plugin ranks with a live LLM call. When Jev is absent or unconfigured, the router uses deterministic ranking. A failed Jev handoff assessment uses a progress-based decision and records a route warning. A failed managed ai-memory confirmation still stops handoff.
 * A Jev ranking failure adds a `route_warning` event and a `route_warnings` entry to the task record, identifying work or review ranking and the exception class. Exception messages and task prompts are omitted. Successful choices appear as `jev_answer` events, so a task can show both successful Jev decisions and fallback for later choices.
 * When a chosen optional integration fails, task replies may include a `degraded` record with a stable code and remediation link. Check submit, status, and wait; see [Troubleshooting](troubleshooting.md).

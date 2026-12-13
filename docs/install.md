@@ -82,6 +82,8 @@ Every setup check reports `[ok]`, `[warn]`, `[skip]`, or `[fail]`. Jev ranking f
 
 The optional label is a short name shown in status and wait; omit secrets and prompts. The submit response returns an `owner_token`.
 
+For a change task that needs its own branch, add `"branch": "fix/api-test"` to the submission. The router creates it from current HEAD, or reuses it if it is already checked out in the submitted worktree. The branch stays checked out, and submit, status, and wait report its name. Omit `branch` to use the current checkout.
+
 3. Poll with `{"action": "wait", "task_id": "<id from step 2>", "owner_token": "<token from the submit response>"}`. A healthy run ends `completed`; with the default `independent-review: true` the record holds two independent review verdicts, and with it switched off the record says the review was skipped. The task record under `runtime/cli-tasks/<task_id>.json` holds the full attempt history. Check any nonempty `degraded` array in submit, status, and wait replies. See [Optional integrations](optional-integrations.md#read-degraded-records) for the reporting contract.
 
 While a task runs, ask your agent to poll with `wait`. Each response carries `phase`, `updated_at` and `latest_event`; once routing starts it also carries `route` and `routes_used`, and a task submitted with a `label` also shows it. A healthy run walks through queued, worker running, reviewing, and verifying, then ends `completed` with two independent review verdicts by default. Long stretches in `worker_running` are normal, since workers can run for up to 30 minutes.

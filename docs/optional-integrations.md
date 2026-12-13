@@ -18,7 +18,7 @@ Set `ai-memory` in `cli-router.yaml` or cli-router's plugin settings.
 | `auto` | Use managed memory when ready. Otherwise run one standalone worker attempt. |
 | `enabled` | Require managed memory before routing. Missing preflight blocks the task. |
 
-Standalone reviews have no ledger confirmation. A failed managed attempt confirmation still stops handoff. An affected review can finish unreviewed, never passed.
+Standalone runs invoke the CLI directly, allow only one worker attempt per task with no cross-attempt handoff memory, and run reviews without ledger confirmation. A failed managed attempt confirmation still stops handoff. An affected review can finish unreviewed, never passed.
 
 The router treats ai-memory as chosen under `enabled` or `auto`, or when an installed CLI is available under implicit `auto`. Explicit `disabled` wins. A supported direct plugin setting also counts.
 
