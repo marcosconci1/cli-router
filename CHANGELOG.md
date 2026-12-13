@@ -1,9 +1,13 @@
 # Changelog
 
-## 0.9.2
+## 0.10.0
 
-- Let change tasks request a local branch. The router selects it before launching the worker so normal commits work with the sandbox's Git protections.
-- Give both reviewers the starting commit and, when supplied, the task ref so they can verify committed content even when the snapshot shows the base branch and local changes.
+- Let change tasks request a local branch before launching the worker, and give both reviewers the starting commit and task ref so committed changes verify cleanly.
+- Keep the full independent review pool available when a task pins its worker CLI or model.
+- Carry verified Antigravity (`agy`) hook session context across handoffs and independent reviews.
+- Deduplicate terminal error notifications and classify account-wide auth failures surfaced through the `ai-memory` ledger as `account_stop`.
+- Run review sandboxes with a disk-backed temporary directory (`review-tmp/<task_id>`) and add a disk-headroom check to `doctor` / `setup --check`.
+- Overhaul `README.md` for clarity and accuracy while preserving moved operational details across `docs/`.
 
 ## 0.9.1
 
